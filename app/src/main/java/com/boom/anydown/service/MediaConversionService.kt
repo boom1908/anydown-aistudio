@@ -27,8 +27,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.InterruptedIOException
 import java.util.concurrent.ConcurrentLinkedQueue
 
 enum class ConversionType(val label: String, val extension: String, val mimeType: String) {
@@ -118,7 +120,8 @@ class MediaConversionService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
     private var queueJob: Job? = null
-    private var activeProcess: Process? = null
+    @Volatile private var activeProcess: Process? = null
+    @Volatile private var isCancelled = false
     private var wakeLock: PowerManager.WakeLock? = null
     private val taskQueue = ConcurrentLinkedQueue<ConversionQueueItem>()
 
@@ -145,6 +148,7 @@ class MediaConversionService : Service() {
                 val type = runCatching { ConversionType.valueOf(typeName ?: "") }.getOrDefault(ConversionType.MP3)
 
                 if (!uriStrings.isNullOrEmpty()) {
+                    isCancelled = false
                     val newItems = uriStrings.map { ConversionQueueItem(Uri.parse(it), type) }
                     taskQueue.addAll(newItems)
                     totalBatchSize += newItems.size
@@ -185,27 +189,48 @@ class MediaConversionService : Service() {
     private suspend fun drainConversionQueue() {
         acquireWakeLock()
         var lastType = ConversionType.MP3
+        var failedCount = 0
+        var lastFailureMessage: String? = null
 
         try {
-            while (true) {
+            while (!isCancelled) {
                 val item = taskQueue.poll() ?: break
                 lastType = item.type
-                val currentIndex = completedBatchCount + 1
+                val currentIndex = completedBatchCount + failedCount + 1
                 val totalCount = maxOf(totalBatchSize, 1)
 
-                convertSingleItem(item.uri, item.type, currentIndex, totalCount)
-                completedBatchCount++
+                try {
+                    convertSingleItem(item.uri, item.type, currentIndex, totalCount)
+                    completedBatchCount++
+                } catch (e: Throwable) {
+                    if (isCancelled || e is CancellationException || e is InterruptedException || e is InterruptedIOException) {
+                        throw e
+                    }
+                    failedCount++
+                    lastFailureMessage = e.message ?: "Conversion failed."
+                    CrashLogger.log("FFMPEG ITEM FAILED (${item.uri}): ${e.stackTraceToString()}")
+                    // For single-item jobs, rethrow immediately; for batches, keep converting remaining files.
+                    if (totalCount <= 1) throw e
+                }
             }
 
-            val destination = DownloadLocation.displayName(this)
-            MediaConversionManager.updateState(
-                ConversionState.Success(lastType, completedBatchCount, destination)
-            )
-            showCompletedNotification(lastType, completedBatchCount, destination)
+            if (isCancelled) return
+
+            if (completedBatchCount == 0 && failedCount > 0) {
+                MediaConversionManager.updateState(
+                    ConversionState.Error(lastType, lastFailureMessage ?: "Conversion failed.")
+                )
+            } else {
+                val destination = DownloadLocation.displayName(this)
+                MediaConversionManager.updateState(
+                    ConversionState.Success(lastType, completedBatchCount, destination)
+                )
+                showCompletedNotification(lastType, completedBatchCount, destination)
+            }
 
         } catch (e: Throwable) {
-            if (e is InterruptedException) {
-                CrashLogger.log("FFMPEG CONVERSION QUEUE INTERRUPTED")
+            if (isCancelled || e is CancellationException || e is InterruptedException || e is InterruptedIOException) {
+                CrashLogger.log("FFMPEG CONVERSION QUEUE CANCELLED/INTERRUPTED")
             } else {
                 CrashLogger.log("FFMPEG CONVERSION QUEUE ERROR: ${e.stackTraceToString()}")
                 MediaConversionManager.updateState(
@@ -269,10 +294,13 @@ class MediaConversionService : Service() {
                 throw IllegalStateException("FFmpeg converter binary is missing (searched ${ffmpegBin.absolutePath}).")
             }
 
-            // 4. Construct FFmpeg command
+            // 4. Construct FFmpeg command (-nostdin prevents blocking on stdin; -loglevel error reduces stderr noise)
             val command = when (type) {
                 ConversionType.MP3 -> listOf(
                     ffmpegBin.absolutePath,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel", "error",
                     "-y",
                     "-i", tempInputFile.absolutePath,
                     "-vn",
@@ -283,6 +311,9 @@ class MediaConversionService : Service() {
                 )
                 ConversionType.H264 -> listOf(
                     ffmpegBin.absolutePath,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel", "error",
                     "-y",
                     "-i", tempInputFile.absolutePath,
                     "-c:v", "libx264",
@@ -314,57 +345,92 @@ class MediaConversionService : Service() {
             val process = pb.start()
             activeProcess = process
 
-            // 5. Read line by line progress
+            // Continuously drain stderr on a background thread so FFmpeg can NEVER deadlock
+            // when the OS pipe buffer fills up with warnings/errors.
+            val stderrBuffer = StringBuilder()
+            val stderrDrainer = Thread {
+                runCatching {
+                    process.errorStream.bufferedReader().use { errReader ->
+                        val buf = CharArray(2048)
+                        while (true) {
+                            val read = errReader.read(buf)
+                            if (read <= 0) break
+                            synchronized(stderrBuffer) {
+                                if (stderrBuffer.length > 8192) {
+                                    stderrBuffer.delete(0, stderrBuffer.length - 4096)
+                                }
+                                stderrBuffer.append(buf, 0, read)
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                name = "ffmpeg-stderr-drain"
+                isDaemon = true
+                start()
+            }
+
+            // 5. Read line by line progress from stdout
             var lastNotificationTime = 0L
             var lastPercent = 0
             var currentSpeed = "1.0x"
 
-            val reader = process.inputStream.bufferedReader()
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.startsWith("out_time_us=")) {
-                    val outTimeUs = line.substringAfter("out_time_us=").trim().toLongOrNull() ?: 0L
-                    val currentTimeMs = outTimeUs / 1000L
-                    if (totalDurationMs > 0) {
-                        val filePercent = ((currentTimeMs * 100) / totalDurationMs).toInt().coerceIn(0, 99)
-                        if (filePercent != lastPercent) {
-                            lastPercent = filePercent
-                            val overallPercent = (((completedBatchCount * 100) + filePercent) / totalCount).coerceIn(0, 99)
+            process.inputStream.bufferedReader().use { reader ->
+                while (!isCancelled) {
+                    val line = reader.readLine() ?: break
+                    if (line.startsWith("out_time_us=")) {
+                        val outTimeUs = line.substringAfter("out_time_us=").trim().toLongOrNull() ?: 0L
+                        val currentTimeMs = outTimeUs / 1000L
+                        if (totalDurationMs > 0) {
+                            val filePercent = ((currentTimeMs * 100) / totalDurationMs).toInt().coerceIn(0, 99)
+                            if (filePercent != lastPercent) {
+                                lastPercent = filePercent
+                                val overallPercent = (((completedBatchCount * 100) + filePercent) / totalCount).coerceIn(0, 99)
 
-                            MediaConversionManager.updateState(
-                                ConversionState.Processing(
-                                    type = type,
-                                    fileName = fileName,
-                                    currentFileIndex = currentIndex,
-                                    totalFiles = totalCount,
-                                    filePercent = filePercent,
-                                    overallPercent = overallPercent,
-                                    speed = currentSpeed
+                                MediaConversionManager.updateState(
+                                    ConversionState.Processing(
+                                        type = type,
+                                        fileName = fileName,
+                                        currentFileIndex = currentIndex,
+                                        totalFiles = totalCount,
+                                        filePercent = filePercent,
+                                        overallPercent = overallPercent,
+                                        speed = currentSpeed
+                                    )
                                 )
-                            )
 
-                            val now = System.currentTimeMillis()
-                            if (now - lastNotificationTime > 600L) {
-                                lastNotificationTime = now
-                                updateProgressNotification(
-                                    type, fileName, currentIndex, totalCount, filePercent, overallPercent, currentSpeed
-                                )
+                                val now = System.currentTimeMillis()
+                                if (now - lastNotificationTime > 600L) {
+                                    lastNotificationTime = now
+                                    updateProgressNotification(
+                                        type, fileName, currentIndex, totalCount, filePercent, overallPercent, currentSpeed
+                                    )
+                                }
                             }
                         }
+                    } else if (line.startsWith("speed=")) {
+                        val s = line.substringAfter("speed=").trim()
+                        if (s.isNotBlank() && s != "N/A") {
+                            currentSpeed = s
+                        }
+                    } else if (line.startsWith("progress=end")) {
+                        break
                     }
-                } else if (line.startsWith("speed=")) {
-                    val s = line.substringAfter("speed=").trim()
-                    if (s.isNotBlank() && s != "N/A") {
-                        currentSpeed = s
-                    }
-                } else if (line.startsWith("progress=end")) {
-                    break
                 }
             }
 
+            if (isCancelled) {
+                throw InterruptedException("Conversion cancelled")
+            }
+
             val exitCode = process.waitFor()
+            runCatching { stderrDrainer.join(1500L) }
+            if (isCancelled) {
+                throw InterruptedException("Conversion cancelled")
+            }
+
             if (exitCode != 0 || !tempOutputFile.exists() || tempOutputFile.length() == 0L) {
-                val errLog = process.errorStream.bufferedReader().use { it.readText() }
+                val errLog = synchronized(stderrBuffer) { stderrBuffer.toString().trim() }
                 CrashLogger.log("FFMPEG CONVERSION FAILED: exitCode=$exitCode errLog=$errLog")
                 throw IllegalStateException("Conversion process failed (exit code $exitCode).")
             }
@@ -380,6 +446,7 @@ class MediaConversionService : Service() {
     }
 
     private fun cancelAllConversions(reason: String) {
+        isCancelled = true
         taskQueue.clear()
         activeProcess?.destroyForcibly()
         queueJob?.cancel()
@@ -541,6 +608,7 @@ class MediaConversionService : Service() {
     }
 
     override fun onDestroy() {
+        isCancelled = true
         releaseWakeLock()
         activeProcess?.destroyForcibly()
         queueJob?.cancel()

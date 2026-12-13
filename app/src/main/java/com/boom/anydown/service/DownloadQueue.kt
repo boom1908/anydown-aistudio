@@ -9,6 +9,7 @@ import com.boom.anydown.model.DownloadStatus
 import com.boom.anydown.model.DownloadedItem
 import com.boom.anydown.util.CrashLogger
 import com.boom.anydown.util.HistoryManager
+import com.boom.anydown.util.deleteSavedUri
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -210,7 +211,7 @@ object DownloadQueue {
         val item = _items.value.find { it.id == id }
         if (item != null && item.filePath.isNotEmpty()) {
             try {
-                context.contentResolver.delete(Uri.parse(item.filePath), null, null)
+                deleteSavedUri(context, item.filePath)
             } catch (e: Exception) {
                 CrashLogger.log("Failed to delete file from disk: ${e.message}")
             }

@@ -70,30 +70,78 @@ def _format_duration(seconds):
     h, m = divmod(m, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
+# YouTube player clients that work on Android (without a JS runtime or PO token).
+# 'default' resolves to yt-dlp's own JS-less default (currently 'visionos'), and
+# 'ios_producer' provides a second JS-less/POT-less fallback (including Made-for-Kids videos).
+_YT_PRIMARY_CLIENTS = ['default', 'ios_producer']
+_YT_FALLBACK_CLIENTS = ['ios_producer', 'visionos', 'ios', 'android', 'web_safari', 'tv_samsung']
+
+
+def _is_format_unavailable_error(err):
+    msg = str(err or "").lower()
+    return any(k in msg for k in (
+        "requested format is not available",
+        "format is not available",
+        "no video formats found",
+        "unable to download format",
+    ))
+
+
+def _unwrap_info(info):
+    if isinstance(info, dict) and info.get("entries"):
+        for entry in info["entries"]:
+            if isinstance(entry, dict):
+                return entry
+    return info or {}
+
+
 def fetch_video_info(url):
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}}
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        return {
-            "title": info.get("title", "Unknown Video"),
-            "thumbnailUrl": info.get("thumbnail", ""),
-            "durationText": _format_duration(info.get("duration", 0)),
-            "formats": [
-                {"id": "full", "label": "Video + Audio (Best Quality)",
-                 "subtitle": "Best available · MP4",
-                 "sizeText": "Size depends on best quality"},
-                {"id": "audio", "label": "Audio Only (M4A)",
-                 "subtitle": "Fast · M4A (AAC)", "sizeText": "5-10 MB"},
-                {"id": "mp3", "label": "Audio Only (MP3)",
-                 "subtitle": "Universal · 192 kbps MP3", "sizeText": "5-10 MB"},
-                {"id": "fast", "label": "Fast Download",
-                 "subtitle": "720p · MP4", "sizeText": "<50 MB"},
-            ]
+    def _extract(clients):
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'noplaylist': True,
+            'skip_download': True,
+            'ignore_no_formats_error': True,
+            'format': 'best/bestvideo*+bestaudio/bestaudio*',
+            'extractor_args': {'youtube': {'player_client': clients}},
         }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    try:
+        raw_info = _extract(_YT_PRIMARY_CLIENTS)
+    except yt_dlp.utils.DownloadError as err:
+        if _is_format_unavailable_error(err):
+            raw_info = _extract(_YT_FALLBACK_CLIENTS)
+        else:
+            raise
+
+    info = _unwrap_info(raw_info)
+    title = info.get("title") or (raw_info.get("title") if isinstance(raw_info, dict) else None) or "Unknown Video"
+    thumb = info.get("thumbnail") or ""
+    if not thumb:
+        thumbs = info.get("thumbnails") or []
+        if thumbs:
+            thumb = thumbs[-1].get("url", "")
+    duration = info.get("duration") or 0
+
+    return {
+        "title": title,
+        "thumbnailUrl": thumb,
+        "durationText": _format_duration(duration),
+        "formats": [
+            {"id": "full", "label": "Video + Audio (Best Quality)",
+             "subtitle": "Best available · MP4",
+             "sizeText": "Size depends on best quality"},
+            {"id": "audio", "label": "Audio Only (M4A)",
+             "subtitle": "Fast · M4A (AAC)", "sizeText": "5-10 MB"},
+            {"id": "mp3", "label": "Audio Only (MP3)",
+             "subtitle": "Universal · 192 kbps MP3", "sizeText": "5-10 MB"},
+            {"id": "fast", "label": "Fast Download",
+             "subtitle": "720p · MP4", "sizeText": "<50 MB"},
+        ]
+    }
 
 def _format_bytes(bytes_count):
     if not bytes_count or bytes_count <= 0:
@@ -113,6 +161,69 @@ def _format_speed(speed_bytes_sec):
     else:
         return f"{speed_bytes_sec / (1024 * 1024):.1f} MB/s"
 
+
+def _resolve_downloaded_file(ydl, raw_info, format_type, pp_paths, dl_paths, output_dir, pre_existing):
+    # 1. Prefer exact filepath emitted by postprocessor_hook (e.g., after FFmpeg merge/MP3 extract)
+    for p in reversed(pp_paths):
+        if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p
+
+    # 2. Inspect yt-dlp's own requested_downloads metadata (handles merged & postprocessed files)
+    info = _unwrap_info(raw_info)
+    for container in (info, raw_info if isinstance(raw_info, dict) else {}):
+        for rd in (container.get("requested_downloads") or []):
+            fp = rd.get("filepath") or rd.get("_filename")
+            if fp and os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                return fp
+
+    # 3. Check prepare_filename and expected target extensions (guarding against '.NA')
+    try:
+        prepared = ydl.prepare_filename(info)
+    except Exception:
+        prepared = ""
+
+    if prepared:
+        base_name, ext = os.path.splitext(prepared)
+        if format_type == "mp3":
+            target_exts = [".mp3"]
+        elif format_type == "audio":
+            target_exts = [".m4a", ".mp3", ".opus", ".webm"]
+        else:
+            target_exts = [".mp4", ".mkv", ".webm"]
+
+        for t_ext in target_exts:
+            cand = base_name + t_ext
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                return cand
+        if ext.lower() != ".na" and os.path.isfile(prepared) and os.path.getsize(prepared) > 0:
+            return prepared
+
+    # 4. Check filenames seen by progress_hook
+    for p in reversed(dl_paths):
+        if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p
+
+    # 5. Final fallback: newest newly-created non-partial media file in output_dir
+    try:
+        newest = None
+        newest_mtime = -1.0
+        for name in os.listdir(output_dir):
+            if name in pre_existing or name.endswith((".part", ".ytdl", ".tmp")):
+                continue
+            full_path = os.path.join(output_dir, name)
+            if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+                mt = os.path.getmtime(full_path)
+                if mt > newest_mtime:
+                    newest_mtime = mt
+                    newest = full_path
+        if newest:
+            return newest
+    except Exception:
+        pass
+
+    raise FileNotFoundError(f"Downloaded media file could not be located (expected: {prepared or 'unknown'})")
+
+
 def fetch_video(url, ffmpeg_dir, output_dir, format_type, callback):
     if ffmpeg_dir:
         native_dir = os.path.dirname(os.path.abspath(ffmpeg_dir)) if os.path.isfile(ffmpeg_dir) else os.path.abspath(ffmpeg_dir)
@@ -129,6 +240,12 @@ def fetch_video(url, ffmpeg_dir, output_dir, format_type, callback):
         "seen_audio": False,
         "video_height": None
     }
+    pp_finished_paths = []
+    dl_finished_paths = []
+    try:
+        pre_existing = set(os.listdir(output_dir))
+    except Exception:
+        pre_existing = set()
 
     def report(pct, st_code, st_text, dt_text, downloaded=0, total=0, speed=0):
         if callback.isCancelled():
@@ -198,6 +315,9 @@ def fetch_video(url, ffmpeg_dir, output_dir, format_type, callback):
                 report(percent, "downloading_video", stage_text, size_detail, downloaded, total, speed)
 
         elif status == 'finished':
+            finished_path = d.get('filename')
+            if finished_path:
+                dl_finished_paths.append(finished_path)
             downloaded = d.get('downloaded_bytes', 0)
             if format_type == "full":
                 if not stream_tracker["seen_audio"]:
@@ -224,65 +344,81 @@ def fetch_video(url, ffmpeg_dir, output_dir, format_type, callback):
                 report(100, "processing", "Extracting M4A audio with FFmpeg...", "Finalizing M4A audio", 0, 0, 0)
             else:
                 report(100, "finished", "Finalizing file...", "", 0, 0, 0)
+        elif pp_status == 'finished':
+            info_dict = d.get('info_dict') or {}
+            fp = info_dict.get('filepath')
+            if fp:
+                pp_finished_paths.append(fp)
 
-    base = {
-        'progress_hooks': [progress_hook],
-        'postprocessor_hooks': [postprocessor_hook],
-        'ffmpeg_location': ffmpeg_dir,
-        'outtmpl': f'{output_dir}/%(title)s_{format_type}.%(ext)s',
-        'overwrites': True,
-        'nopart': False,
-        'socket_timeout': 30,
-        'retries': 10,
-        'fragment_retries': 10,
-        'extractor_retries': 3,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'web'],
+    def _build_opts(clients, relaxed_format=False):
+        base = {
+            'progress_hooks': [progress_hook],
+            'postprocessor_hooks': [postprocessor_hook],
+            'ffmpeg_location': ffmpeg_dir,
+            'outtmpl': f'{output_dir}/%(title)s_{format_type}.%(ext)s',
+            'noplaylist': True,
+            'overwrites': True,
+            'nopart': False,
+            'socket_timeout': 30,
+            'retries': 10,
+            'fragment_retries': 10,
+            'extractor_retries': 3,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': clients,
+                }
+            },
+        }
+
+        if format_type == "full":
+            return {**base, 'format': 'bestvideo*+bestaudio/best', 'merge_output_format': 'mp4'}
+        elif format_type == "mp3":
+            return {
+                **base,
+                'format': 'bestaudio*/best',
+                'postprocessors': [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': 'mp3',
+                    'preferredquality': '192',
+                }],
+                'outtmpl': f'{output_dir}/%(title)s_audio.%(ext)s',
             }
-        },
-    }
+        elif format_type == "audio":
+            return {
+                **base,
+                'format': 'bestaudio*/best' if relaxed_format else 'bestaudio[ext=m4a]/bestaudio*/best',
+                'postprocessors': [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': 'm4a',
+                    'preferredquality': '192',
+                }],
+                'outtmpl': f'{output_dir}/%(title)s_audio.%(ext)s',
+            }
+        else:
+            fmt = (
+                'bestvideo*+bestaudio/best'
+                if relaxed_format
+                else 'best[height<=720][ext=mp4]/best[height<=720]/bestvideo*[height<=720]+bestaudio/bestvideo*+bestaudio/best'
+            )
+            return {**base, 'format': fmt, 'merge_output_format': 'mp4'}
 
-    if format_type == "full":
-        opts = {**base, 'format': 'bestvideo+bestaudio/best', 'merge_output_format': 'mp4'}
-    elif format_type == "mp3":
-        opts = {
-            **base,
-            'format': 'bestaudio/best',
-            'postprocessors': [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
-            }],
-            'outtmpl': f'{output_dir}/%(title)s_audio.%(ext)s',
-        }
-    elif format_type == "audio":
-        opts = {
-            **base,
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'postprocessors': [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'm4a',
-                'preferredquality': '192',
-            }],
-            'outtmpl': f'{output_dir}/%(title)s_audio.%(ext)s',
-        }
-    else:
-        opts = {**base, 'format': 'best[height<=720][ext=mp4]/best[height<=720]'}
+    def _run_download(opts):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            return _resolve_downloaded_file(
+                ydl, info, format_type, pp_finished_paths, dl_finished_paths, output_dir, pre_existing
+            )
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        prepared = ydl.prepare_filename(info)
-        if format_type in ("mp3", "audio"):
-            ext_target = "mp3" if format_type == "mp3" else "m4a"
-            base_name = os.path.splitext(prepared)[0]
-            cand = base_name + "." + ext_target
-            if os.path.exists(cand):
-                return cand
-            cand2 = prepared.rsplit('.', 1)[0] + '.' + ext_target
-            if os.path.exists(cand2):
-                return cand2
-        return prepared
+    try:
+        return _run_download(_build_opts(_YT_PRIMARY_CLIENTS, relaxed_format=False))
+    except yt_dlp.utils.DownloadError as err:
+        if callback.isCancelled():
+            raise DownloadCancelled("User cancelled")
+        if _is_format_unavailable_error(err):
+            stream_tracker["seen_audio"] = False
+            stream_tracker["video_height"] = None
+            return _run_download(_build_opts(_YT_FALLBACK_CLIENTS, relaxed_format=True))
+        raise
 
 
 # ---------------------------------------------------------------------------

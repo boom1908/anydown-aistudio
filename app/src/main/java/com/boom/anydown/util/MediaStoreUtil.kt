@@ -58,8 +58,25 @@ private fun saveToTree(
         } ?: throw IllegalStateException("Could not open the selected folder")
         return uri.toString()
     } catch (error: Throwable) {
-        runCatching { resolver.delete(uri, null, null) }
+        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
         throw error
+    }
+}
+
+fun deleteSavedUri(context: Context, uriString: String): Boolean {
+    if (uriString.isBlank()) return false
+    val uri = Uri.parse(uriString)
+    return when {
+        uri.scheme == "file" || uri.scheme.isNullOrBlank() -> {
+            val file = File(uri.path ?: uriString)
+            !file.exists() || file.delete()
+        }
+        DocumentsContract.isDocumentUri(context, uri) -> {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }
+        else -> {
+            context.contentResolver.delete(uri, null, null) > 0
+        }
     }
 }
 
